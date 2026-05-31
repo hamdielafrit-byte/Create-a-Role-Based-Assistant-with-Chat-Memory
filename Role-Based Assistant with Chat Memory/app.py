@@ -1,22 +1,61 @@
 from flask import Flask, render_template, request, jsonify
-import ollama
+from langchain_ollama import ChatOllama
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.runnables.history import RunnableWithMessageHistory
 
 app = Flask(__name__)
-# Secret key is required by Flask to securely store session memory
-app.secret_key = "super_secret_travel_key"
+app.secret_key = "langchain_strict_travel_secret"
 
-SYSTEM_ROLE = "You are a helpful travel assistant who suggests budget-friendly trips."
+# Initialize our LangChain ChatOllama Model
+model = ChatOllama(model="llama3.2:1b")
 
-# Global dictionary to hold memory for active sessions
-# (Keeps user conversations isolated)
-sessions_memory = {}
+# =====================================================================
+# SYSTEM PERSONA WITH STRICT GUARDRAILS
+# =====================================================================
+# We explicitly state what the model is allowed to do, and forbid everything else.
+STRICT_TRAVEL_ROLE = (
+    "You are a strict, helpful travel assistant who ONLY suggests budget-friendly trips "
+    "and answers travel-related questions.\n\n"
+    "CRITICAL RULE: You must absolutely refuse to answer any questions that are not related "
+    "to travel, destinations, itineraries, packing, or trip budgeting. If a user asks you about "
+    "coding, math, general knowledge, science, history, or anything outside of travel, you must "
+    "politely reply with exactly: 'I am sorry, but I am programmed exclusively as a budget travel assistant. "
+    "I cannot help with non-travel related inquiries.'"
+)
+
+# Define the Chat Prompt layout
+prompt_template = ChatPromptTemplate.from_messages([
+    ("system", STRICT_TRAVEL_ROLE),
+    MessagesPlaceholder(variable_name="chat_history"),
+    ("human", "{input}")
+])
+
+# Create the LangChain processing chain (LCEL pipe)
+chain = prompt_template | model
+
+# Global store to hold chat history objects isolated by session IDs
+session_histories = {}
+
+def get_session_history(session_id: str) -> InMemoryChatMessageHistory:
+    """Helper function to fetch or create chat history for a specific user."""
+    if session_id not in session_histories:
+        session_histories[session_id] = InMemoryChatMessageHistory()
+    return session_histories[session_id]
+
+# Wrap our chain with message history capability
+chain_with_history = RunnableWithMessageHistory(
+    chain,
+    get_session_history,
+    input_messages_key="input",
+    history_messages_key="chat_history"
+)
 
 @app.route("/")
 def home():
-    # Generate a unique session ID for the user window (simplified for demo)
     session_id = request.remote_addr
-    # Reset/Initialize memory when they first load or refresh the page
-    sessions_memory[session_id] = [{"role": "system", "content": SYSTEM_ROLE}]
+    if session_id in session_histories:
+        session_histories[session_id].clear()
     return render_template("index.html")
 
 @app.route("/chat", methods=["POST"])
@@ -27,23 +66,12 @@ def chat():
     if not user_message:
         return jsonify({"error": "Empty message"}), 400
 
-    # Ensure memory exists for this session
-    if session_id not in sessions_memory:
-        sessions_memory[session_id] = [{"role": "system", "content": SYSTEM_ROLE}]
-
-    # 1. Append User message to memory
-    sessions_memory[session_id].append({"role": "user", "content": user_message})
-
     try:
-        # 2. Call Ollama with the full memory history
-        response = ollama.chat(
-            model="llama3.2:1b",
-            messages=sessions_memory[session_id]
-        )
-        assistant_response = response['message']['content']
-
-        # 3. Append Assistant response to memory
-        sessions_memory[session_id].append({"role": "assistant", "content": assistant_response})
+        config = {"configurable": {"session_id": session_id}}
+        result = chain_with_history.invoke({"input": user_message}, config=config)
+        
+        # Extract the text content from LangChain's response
+        assistant_response = result.content
 
         return jsonify({"response": assistant_response})
 
@@ -51,5 +79,4 @@ def chat():
         return jsonify({"error": str(e)}), 500
 
 if __name__ == "__main__":
-    # Runs the local development server
     app.run(debug=True)
